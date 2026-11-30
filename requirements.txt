@@ -1,0 +1,2 @@
+temporalio>=1.37,<2
+anthropic>=2.14,<3

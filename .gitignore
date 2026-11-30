@@ -1,0 +1,8 @@
+env/
+__pycache__/
+tasks.json
+tasks.json.tmp
+.env
+.env.*
+*.db
+.DS_Store
