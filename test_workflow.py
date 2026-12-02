@@ -4,6 +4,7 @@ They use Temporal's test server (downloaded automatically the first time) and
 the mock model, so they need no API key and no running dev server. The state
 file goes to a temporary folder.
 """
+import asyncio
 import json
 import os
 import tempfile
@@ -53,7 +54,10 @@ class AgentWorkflowTest(unittest.IsolatedAsyncioTestCase):
         os.environ.pop("ANTHROPIC_API_KEY", None)  # force mock mode
         attempts.clear()
 
-    async def run_agent(self, tool_activity: Any) -> str:
+    async def run_agent(self, tool_activity: Any = activities.run_tool, answer: bool | None = None) -> str:
+        """Run the workflow to the end. If answer is given, the run asks before
+        creating the reminder, and this sends that answer once it is waiting."""
+        goal = "Add my two tasks and remind me about the first one."
         async with await WorkflowEnvironment.start_time_skipping() as env:
             async with Worker(
                 env.client,
@@ -61,24 +65,39 @@ class AgentWorkflowTest(unittest.IsolatedAsyncioTestCase):
                 workflows=[AgentWorkflow],
                 activities=[activities.read_context, activities.call_model, tool_activity],
             ):
-                return await env.client.execute_workflow(
+                handle = await env.client.start_workflow(
                     AgentWorkflow.run,
-                    "Add my two tasks and remind me about the first one.",
+                    args=[goal] if answer is None else [goal, True],
                     id="test-run-0001",
                     task_queue="test-queue",
                 )
+                if answer is not None:
+                    asked = None
+                    for _ in range(100):  # up to ten seconds; it takes well under one
+                        asked = await handle.query(AgentWorkflow.waiting_on)
+                        if asked:
+                            break
+                        await asyncio.sleep(0.1)
+                    self.assertEqual(asked and asked["tool"], "create_reminder")
+                    # The run is stopped at the question: tasks are in, the reminder is not.
+                    self.assertEqual(self.read_state()["reminders"], {})
+                    await handle.signal(AgentWorkflow.decide, answer)
+                return await handle.result()
 
-    def assert_state_is_correct(self) -> None:
-        state = json.loads(self.state_file.read_text())
+    def read_state(self) -> dict[str, Any]:
+        return json.loads(self.state_file.read_text())
+
+    def assert_state_is_correct(self, reminders: int = 1) -> None:
+        state = self.read_state()
         self.assertEqual(
             [item["id"] for item in state["items"]],
             ["book-dentist-0001", "draft-planning-doc-0001"],
         )
-        self.assertEqual(len(state["reminders"]), 1)
+        self.assertEqual(len(state["reminders"]), reminders)
         self.assertEqual(state["completed"], [])
 
     async def test_mock_run_completes(self) -> None:
-        result = await self.run_agent(activities.run_tool)
+        result = await self.run_agent()
         self.assertEqual(result, "Logged 2 items and set 1 reminder.")
         self.assert_state_is_correct()
 
@@ -90,6 +109,16 @@ class AgentWorkflowTest(unittest.IsolatedAsyncioTestCase):
         # an "already exists" error for a change that did happen.
         self.assertFalse(any(result["is_error"] for result in attempts))
         self.assert_state_is_correct()
+
+    async def test_approved_reminder_is_created(self) -> None:
+        result = await self.run_agent(answer=True)
+        self.assertEqual(result, "Logged 2 items and set 1 reminder.")
+        self.assert_state_is_correct()
+
+    async def test_declined_reminder_is_not_created(self) -> None:
+        result = await self.run_agent(answer=False)
+        self.assertEqual(result, "Logged 2 items. The reminder was not set.")
+        self.assert_state_is_correct(reminders=0)
 
 
 if __name__ == "__main__":

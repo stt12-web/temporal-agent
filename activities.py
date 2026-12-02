@@ -10,6 +10,7 @@ script, so the demo works offline and costs nothing. Set the key to call
 Claude for real.
 """
 import asyncio
+import contextlib
 import datetime
 import os
 from typing import Any
@@ -84,6 +85,27 @@ TOOLS = [
 ]
 
 
+@contextlib.asynccontextmanager
+async def heartbeating():
+    """While a step runs, tell Temporal every two seconds that this worker is alive.
+
+    If the heartbeats stop, Temporal knows the worker is gone once the
+    heartbeat timeout set in workflows.py has passed, and retries the step.
+    Without heartbeats it would have to wait for the step's full timeout.
+    """
+
+    async def beat() -> None:
+        while True:
+            activity.heartbeat()
+            await asyncio.sleep(2)
+
+    task = asyncio.create_task(beat())
+    try:
+        yield
+    finally:
+        task.cancel()
+
+
 @activity.defn
 async def read_context() -> str:
     """Read the clock and the state file once, at the start of a run.
@@ -149,20 +171,24 @@ def _mock_model(messages: list[dict[str, Any]], run_id: str) -> dict[str, Any]:
             "stop_reason": "tool_use",
             "content": [{"type": "tool_use", **call} for call in script[tool_turns]],
         }
-    return {
-        "stop_reason": "end_turn",
-        "content": [{"type": "text", "text": "Logged 2 items and set 1 reminder."}],
-    }
+    reminder_failed = any(result["is_error"] for result in messages[-1]["content"])
+    text = "Logged 2 items. The reminder was not set." if reminder_failed else "Logged 2 items and set 1 reminder."
+    return {"stop_reason": "end_turn", "content": [{"type": "text", "text": text}]}
 
 
 @activity.defn
 async def call_model(messages: list[dict[str, Any]]) -> dict[str, Any]:
     """One model call: send the conversation, get back text or tool requests."""
     activity.logger.info("Calling model (%d messages so far)", len(messages))
-    await asyncio.sleep(STEP_DELAY)
-    if not os.environ.get("ANTHROPIC_API_KEY"):
-        return _mock_model(messages, activity.info().workflow_id)
+    async with heartbeating():
+        await asyncio.sleep(STEP_DELAY)
+        if not os.environ.get("ANTHROPIC_API_KEY"):
+            return _mock_model(messages, activity.info().workflow_id)
+        return await _call_claude(messages)
 
+
+async def _call_claude(messages: list[dict[str, Any]]) -> dict[str, Any]:
+    """The real model call. Only used when ANTHROPIC_API_KEY is set."""
     import anthropic  # imported here so mock mode works without the package
 
     # max_retries=0: Temporal does the retrying, so there is one retry policy, not two.
@@ -211,13 +237,14 @@ async def run_tool(call_id: str, name: str, args: dict[str, Any]) -> dict[str, A
     repeat and avoid doing the work twice.
     """
     activity.logger.info("Running tool %s (call id %s)", name, call_id)
-    try:
-        # Tools do blocking file and subprocess work, so run them on a thread.
-        output = await asyncio.to_thread(tools.run, call_id, name, args)
-        result = {"content": output, "is_error": False}
-    except tools.ToolError as e:
-        result = {"content": f"error: {e}", "is_error": True}
-    # The pause comes after the work on purpose. Killing the worker here is
-    # the hard case: the change is on disk but Temporal was never told.
-    await asyncio.sleep(STEP_DELAY)
+    async with heartbeating():
+        try:
+            # Tools do blocking file and subprocess work, so run them on a thread.
+            output = await asyncio.to_thread(tools.run, call_id, name, args)
+            result = {"content": output, "is_error": False}
+        except tools.ToolError as e:
+            result = {"content": f"error: {e}", "is_error": True}
+        # The pause comes after the work on purpose. Killing the worker here is
+        # the hard case: the change is on disk but Temporal was never told.
+        await asyncio.sleep(STEP_DELAY)
     return result
